@@ -12,6 +12,7 @@ suppressPackageStartupMessages({
 dictionary <- read_csv(
   file.path("data", "data_dictionary.csv"),
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(), show_col_types = FALSE
 )
 stop_for_problems(dictionary)
@@ -41,66 +42,102 @@ output_dir <- file.path("outputs", "06_topical_menthol_safety")
 studies <- read_csv(
   file.path("data", "data_extraction_form.csv"),
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(),
   show_col_types = FALSE
 )
 stop_for_problems(studies)
 
-reporting_order <- dictionary_values("adverse_event_reporting")
-if (!identical(reporting_order, c(
-  "Events reported", "Explicitly no events reported",
-  "Limited or unclear information", "NI"
-))) {
-  stop("The adverse-event categories have changed; update the Section 06 result labels and ordering.")
+# The form has one column per dictionary field, in dictionary order.
+if (!identical(names(studies), dictionary$column_name)) {
+  missing_fields <- setdiff(dictionary$column_name, names(studies))
+  extra_fields <- setdiff(names(studies), dictionary$column_name)
+  stop(
+    "Extraction form headings must match the dictionary in order.",
+    if (length(missing_fields)) paste0(" Missing: ", paste(missing_fields, collapse = ", "), "."),
+    if (length(extra_fields)) paste0(" Unexpected: ", paste(extra_fields, collapse = ", "), ".")
+  )
 }
+
+# Check the inputs needed by this subsection.
 required_columns <- c(
-  "record_id", "first_author", "publication_year",
+  "record_id", "eppi_record_id", "first_author", "publication_year",
   "adverse_event_reporting", "adverse_event_details"
 )
 if (!all(required_columns %in% names(studies))) {
-  stop("The extraction form is missing a required Section 06 column.")
+  stop("The extraction form is missing a column needed for Section 06.")
 }
-if (nrow(studies) == 0L || anyDuplicated(studies$record_id)) {
-  stop("The extraction form must contain at least one study row and unique record_id values.")
+if (nrow(studies) == 0L) stop("The extraction form is empty.")
+blank_cells <- which(is.na(studies) | trimws(as.matrix(studies)) == "", arr.ind = TRUE)
+if (nrow(blank_cells)) {
+  row <- blank_cells[1, "row"]
+  field <- names(studies)[blank_cells[1, "col"]]
+  stop("Blank ", field, " in data row ", row, " (record_id: ", studies$record_id[row], ").")
 }
-if (any(is.na(studies)) || any(trimws(as.matrix(studies)) == "")) {
-  stop("The extraction form contains a blank value.")
+duplicate_ids <- unique(studies$record_id[duplicated(studies$record_id)])
+if (length(duplicate_ids)) stop("Duplicate record_id: ", paste(duplicate_ids, collapse = ", "))
+
+# A real EPPI-Reviewer record can identify only one included study.
+eppi_ids <- studies$eppi_record_id
+invalid_eppi_id <- !grepl("^([0-9]+|N/A)$", eppi_ids)
+if (any(invalid_eppi_id)) {
+  stop("eppi_record_id must contain digits or N/A in ",
+       paste(studies$record_id[invalid_eppi_id], collapse = ", "), ".")
 }
-if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
-    any(studies$first_author %in% c("NI", "N/A"))) {
-  stop("Each study needs a first-author name and a four-digit publication year.")
+real_eppi_ids <- eppi_ids[eppi_ids != "N/A"]
+duplicate_eppi_ids <- unique(real_eppi_ids[duplicated(real_eppi_ids)])
+if (length(duplicate_eppi_ids)) {
+  stop("Duplicate eppi_record_id: ", paste(duplicate_eppi_ids, collapse = ", "), ".")
 }
 if (any(!grepl("^R([0-9]{3}|[1-9][0-9]{3,})$", studies$record_id)) ||
     any(studies$record_id == "R000")) {
   stop("record_id must use R001-style study identifiers.")
 }
-if (any(!studies$adverse_event_reporting %in% reporting_order) ||
-    any(studies$adverse_event_details == "N/A") ||
-    any((studies$adverse_event_reporting == "NI") !=
-        (studies$adverse_event_details == "NI"))) {
-  stop("Check the adverse-event reporting labels and matching details.")
+if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
+    any(studies$first_author %in% c("NI", "N/A"))) {
+  stop("Each study needs a first-author name and a four-digit publication year.")
 }
 
-# Count each study once. Keep all four categories, including any zero counts.
-reporting_counts <- studies |>
-  mutate(adverse_event_reporting = factor(
-    adverse_event_reporting, levels = reporting_order
-  )) |>
-  count(adverse_event_reporting, .drop = FALSE)
-
-in_text_results <- tibble(
-  result = c(
-    "included_studies",
-    "studies_with_events_reported",
-    "studies_with_explicitly_no_events_reported",
-    "studies_with_limited_or_unclear_information",
-    "studies_with_no_adverse_event_information_identified",
-    "studies_with_any_adverse_event_information"
-  ),
-  value = c(
-    nrow(studies), reporting_counts$n,
-    sum(studies$adverse_event_reporting != "NI")
+# Match each reporting category to its result name. This also specifies the
+# presentation order for Table 2 if the dictionary lists the categories differently.
+result_names <- c(
+  "Events reported" = "studies_with_events_reported",
+  "Explicitly no events reported" = "studies_with_explicitly_no_events_reported",
+  "Limited or unclear information" = "studies_with_limited_or_unclear_information",
+  "NI" = "studies_with_no_adverse_event_information_identified"
+)
+allowed_reporting <- dictionary_values("adverse_event_reporting")
+if (!setequal(allowed_reporting, names(result_names))) {
+  stop(
+    "Check adverse_event_reporting categories against the Section 06 result names. ",
+    "Dictionary: ", paste(allowed_reporting, collapse = "; "), "."
   )
+}
+invalid_status <- !studies$adverse_event_reporting %in% allowed_reporting
+if (any(invalid_status)) {
+  stop("Unrecognised adverse_event_reporting for ",
+       paste(studies$record_id[invalid_status], collapse = ", "), ".")
+}
+invalid_details <- studies$adverse_event_details == "N/A" |
+  ((studies$adverse_event_reporting == "NI") != (studies$adverse_event_details == "NI"))
+if (any(invalid_details)) {
+  stop("Check adverse_event_details against adverse_event_reporting for ",
+       paste(studies$record_id[invalid_details], collapse = ", "), ".")
+}
+
+# One reporting category per study. Retain a zero when a category has no studies.
+category_counts <- studies |>
+  count(
+    category = factor(adverse_event_reporting, levels = names(result_names)),
+    name = "value", .drop = FALSE
+  ) |>
+  transmute(result = unname(result_names[as.character(category)]), value)
+
+in_text_results <- bind_rows(
+  tibble(result = "included_studies", value = nrow(studies)),
+  category_counts,
+  tibble(result = "studies_with_any_adverse_event_information",
+         value = sum(studies$adverse_event_reporting != "NI"))
 )
 
 # Display the extracted account without interpreting or pooling its event counts.
@@ -114,7 +151,7 @@ table_2 <- studies |>
   mutate(study = study_labels) |>
   filter(adverse_event_reporting != "NI") |>
   arrange(
-    match(adverse_event_reporting, reporting_order),
+    match(adverse_event_reporting, names(result_names)),
     first_author, publication_year, record_id, .locale = "en"
   ) |>
   select(study, adverse_event_reporting, adverse_event_details)

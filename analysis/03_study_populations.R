@@ -17,6 +17,7 @@ suppressPackageStartupMessages({
 dictionary <- read_csv(
   file.path("data", "data_dictionary.csv"),
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(), show_col_types = FALSE
 )
 stop_for_problems(dictionary)
@@ -48,29 +49,55 @@ output_dir <- file.path("outputs", "03_study_populations")
 studies <- read_csv(
   input_path,
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(),
   show_col_types = FALSE
 )
 stop_for_problems(studies)
 
+# The form has one column per dictionary field, in dictionary order.
+if (!identical(names(studies), dictionary$column_name)) {
+  missing_fields <- setdiff(dictionary$column_name, names(studies))
+  extra_fields <- setdiff(names(studies), dictionary$column_name)
+  stop(
+    "Extraction form headings must match the dictionary in order.",
+    if (length(missing_fields)) paste0(" Missing: ", paste(missing_fields, collapse = ", "), "."),
+    if (length(extra_fields)) paste0(" Unexpected: ", paste(extra_fields, collapse = ", "), ".")
+  )
+}
+
 # Check the inputs needed by this subsection.
 required_columns <- c(
-  "record_id", "first_author", "publication_year", "study_design",
+  "record_id", "eppi_record_id", "first_author", "publication_year", "study_design",
   "sample_size", "sample_size_basis", "pain_contexts", "participant_sex",
   "country", "who_region"
 )
 if (!all(required_columns %in% names(studies))) {
   stop("The extraction form is missing a column needed for Section 03.")
 }
-if (nrow(studies) == 0L || anyDuplicated(studies$record_id)) {
-  stop("The extraction form must contain at least one study row and unique record_id values.")
+if (nrow(studies) == 0L) stop("The extraction form is empty.")
+blank_cells <- which(is.na(studies) | trimws(as.matrix(studies)) == "", arr.ind = TRUE)
+if (nrow(blank_cells)) {
+  row <- blank_cells[1, "row"]
+  field <- names(studies)[blank_cells[1, "col"]]
+  stop("Blank ", field, " in data row ", row, " (record_id: ", studies$record_id[row], ").")
+}
+duplicate_ids <- unique(studies$record_id[duplicated(studies$record_id)])
+if (length(duplicate_ids)) stop("Duplicate record_id: ", paste(duplicate_ids, collapse = ", "))
+eppi_ids <- studies$eppi_record_id
+invalid_eppi_id <- !grepl("^([0-9]+|N/A)$", eppi_ids)
+if (any(invalid_eppi_id)) {
+  stop("eppi_record_id must contain digits or N/A in ",
+       paste(studies$record_id[invalid_eppi_id], collapse = ", "), ".")
+}
+real_eppi_ids <- eppi_ids[eppi_ids != "N/A"]
+duplicate_eppi_ids <- unique(real_eppi_ids[duplicated(real_eppi_ids)])
+if (length(duplicate_eppi_ids)) {
+  stop("Duplicate eppi_record_id: ", paste(duplicate_eppi_ids, collapse = ", "), ".")
 }
 if (any(!grepl("^R([0-9]{3}|[1-9][0-9]{3,})$", studies$record_id)) ||
     any(studies$record_id == "R000")) {
   stop("record_id must use R001-style study identifiers.")
-}
-if (any(is.na(studies)) || any(trimws(as.matrix(studies)) == "")) {
-  stop("The extraction form contains a blank value.")
 }
 if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
     any(studies$first_author %in% c("NI", "N/A"))) {
@@ -88,20 +115,30 @@ if (!setequal(allowed_origins, c("Induced", "Pre-existing")) ||
   stop("The pain-origin or sex categories have changed; update the Section 03 summaries and figure.")
 }
 
-if (any(!studies$study_design %in% allowed_designs)) {
-  stop("study_design contains an unexpected value.")
+invalid_design <- !studies$study_design %in% allowed_designs
+if (any(invalid_design)) {
+  stop("Unrecognised study_design for ", paste(studies$record_id[invalid_design], collapse = ", "), ".")
 }
-if (any(!studies$sample_size_basis %in% allowed_sample_bases)) {
-  stop("sample_size_basis contains an unexpected value.")
+# Each controlled study counts people once, including across periods or body sites.
+# An unknown design permits a dictionary basis supported by the article.
+valid_basis <- with(studies, case_when(
+  study_design %in% c("Parallel groups", "Cross-over", "Within-person (split-body)") ~
+    sample_size_basis %in% c("randomised", "allocated_or_enrolled"),
+  study_design %in% c("Pre-post", "Single arm") ~
+    sample_size_basis == "started_eligible_menthol_intervention",
+  study_design == "Case report" ~ sample_size_basis == "persons_described",
+  study_design == "NI" ~ sample_size_basis %in% allowed_sample_bases,
+  .default = NA
+))
+if (anyNA(valid_basis)) {
+  unassigned <- studies[is.na(valid_basis), ]
+  stop("No sample_size_basis rule for study_design: ",
+       paste0(unassigned$study_design, " (", unassigned$record_id, ")", collapse = ", "), ".")
 }
-# Check design-specific denominator bases even when the numerical count is NI.
-if (any(studies$study_design == "Case report" &
-        studies$sample_size_basis != "persons_described") ||
-    any(studies$study_design %in% c("Pre-post", "Single arm") &
-        studies$sample_size_basis != "started_eligible_menthol_intervention") ||
-    any(studies$study_design %in% c("Parallel groups", "Cross-over") &
-        !studies$sample_size_basis %in% c("randomised", "allocated_or_enrolled"))) {
-  stop("sample_size_basis does not match the study design; check the dictionary's denominator rules.")
+invalid_basis <- !valid_basis | !studies$sample_size_basis %in% allowed_sample_bases
+if (any(invalid_basis)) {
+  stop("Check sample_size_basis against study_design for ",
+       paste(studies$record_id[invalid_basis], collapse = ", "), ".")
 }
 if (any(!studies$participant_sex %in% allowed_sexes)) {
   stop("participant_sex contains an unexpected value.")
@@ -119,6 +156,7 @@ if (any((studies$country == "NI") != (studies$who_region == "NI")) ||
 country_regions <- read_csv(
   file.path("data", "who_country_regions.csv"),
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(), show_col_types = FALSE
 )
 stop_for_problems(country_regions)
@@ -256,12 +294,25 @@ country_ranks <- country_counts |>
   )
 
 sex_counts <- studies |>
-  count(participant_sex, name = "studies")
+  count(participant_sex = factor(participant_sex, levels = allowed_sexes),
+        name = "studies", .drop = FALSE) |>
+  mutate(participant_sex = as.character(participant_sex))
+if (sum(sex_counts$studies) != nrow(studies)) {
+  stop("The sex composition counts must account for every included study once.")
+}
+studies_by_sex <- setNames(sex_counts$studies, sex_counts$participant_sex)
+single_sex_count <- studies_by_sex[["Female"]] + studies_by_sex[["Male"]]
+
+# Match Table 1 when two included studies share the same author and year.
+studies$label <- paste0(studies$first_author, " (", studies$publication_year, ")")
+duplicate_labels <- duplicated(studies$label) | duplicated(studies$label, fromLast = TRUE)
+studies$label[duplicate_labels] <- paste0(
+  studies$label[duplicate_labels], " [", studies$record_id[duplicate_labels], "]"
+)
 
 case_report_labels <- studies |>
   filter(study_design == "Case report") |>
-  arrange(first_author, publication_year, record_id, .locale = "en") |>
-  mutate(label = paste0(first_author, " (", publication_year, ")"))
+  arrange(first_author, publication_year, record_id, .locale = "en")
 
 single_sex_group_studies <- studies |>
   filter(study_design != "Case report", participant_sex %in% c("Female", "Male"))
@@ -271,7 +322,9 @@ single_sex_group_studies <- studies |>
 group_contexts <- contexts |>
   filter(study_design != "Case report", participant_sex %in% c("Female", "Male")) |>
   mutate(
-    context_pair = paste0(pain_origin, ": ", pain_context),
+    context_pair = paste0(
+      if_else(pain_origin == "Pre-existing", "Clinical", "Experimentally induced"), ": ", pain_context
+    ),
     study_label = paste0(
       first_author, " (", publication_year, ") [", record_id, "]"
     )
@@ -294,113 +347,79 @@ context_summaries <- group_contexts |>
 
 numeric_sample_sizes <- studies |>
   filter(sample_size != "NI") |>
+  arrange(record_id) |>
   transmute(
     record_id,
     first_author,
     publication_year,
+    label,
     sample_size = as.integer(sample_size)
   )
 
 missing_sample_labels <- studies |>
   filter(sample_size == "NI") |>
   arrange(first_author, publication_year, record_id, .locale = "en") |>
-  transmute(label = paste0(first_author, " (", publication_year, ")")) |>
   pull(label) |>
   str_c(collapse = "; ")
 
 maximum_sample_labels <- numeric_sample_sizes |>
   filter(sample_size == max(c(0L, sample_size))) |>
   arrange(first_author, publication_year, record_id, .locale = "en") |>
-  transmute(label = paste0(first_author, " (", publication_year, ")")) |>
   pull(label) |>
   str_c(collapse = "; ")
 
-in_text_results <- tibble(
-  result = c(
-    "included_studies",
-    "most_common_who_region",
-    "most_common_who_region_studies",
-    "african_region_studies",
-    "country_rank_1",
-    "country_rank_1_studies",
-    "country_rank_2",
-    "country_rank_2_studies",
-    "country_rank_3",
-    "country_rank_3_studies",
-    "mixed_sex_studies",
-    "female_only_studies",
-    "male_only_studies",
-    "single_sex_studies",
-    "single_sex_percent",
-    "female_case_report_study_labels",
-    "male_case_report_study_labels",
-    "female_only_group_studies",
-    "female_only_group_pre_existing_studies",
-    "female_only_group_context_summary",
-    "male_only_group_studies",
-    "male_only_group_induced_studies",
-    "male_only_group_context_summary",
-    "numeric_sample_size_studies",
-    "missing_sample_size_studies",
-    "missing_sample_size_study_labels",
-    "minimum_sample_size",
-    "median_sample_size",
-    "maximum_sample_size",
-    "maximum_sample_size_study_labels"
+in_text_results <- tibble::enframe(c(
+  included_studies = nrow(studies),
+  most_common_who_region = if (nrow(most_common_region)) {
+    str_c(most_common_region$region_name, collapse = "; ")
+  } else "NI",
+  most_common_who_region_studies = if (nrow(most_common_region)) max(most_common_region$studies) else "NI",
+  african_region_studies = sum(region_memberships$who_region == "AFR"),
+  country_rank_1 = country_ranks$countries[country_ranks$country_rank == 1L],
+  country_rank_1_studies = country_ranks$studies[country_ranks$country_rank == 1L],
+  country_rank_2 = country_ranks$countries[country_ranks$country_rank == 2L],
+  country_rank_2_studies = country_ranks$studies[country_ranks$country_rank == 2L],
+  country_rank_3 = country_ranks$countries[country_ranks$country_rank == 3L],
+  country_rank_3_studies = country_ranks$studies[country_ranks$country_rank == 3L],
+  mixed_sex_studies = studies_by_sex[["Mixed"]],
+  female_only_studies = studies_by_sex[["Female"]],
+  male_only_studies = studies_by_sex[["Male"]],
+  unknown_sex_studies = studies_by_sex[["NI"]],
+  single_sex_studies = single_sex_count,
+  single_sex_percent = round(100 * single_sex_count / nrow(studies)),
+  female_case_report_study_labels = str_c(
+    case_report_labels$label[case_report_labels$participant_sex == "Female"], collapse = "; "
   ),
-  value = as.character(c(
-    nrow(studies),
-    if (nrow(most_common_region) > 0L) {
-      str_c(most_common_region$region_name, collapse = "; ")
-    } else "NI",
-    if (nrow(most_common_region) > 0L) max(most_common_region$studies) else "NI",
-    sum(region_memberships$who_region == "AFR"),
-    country_ranks$countries[country_ranks$country_rank == 1L],
-    country_ranks$studies[country_ranks$country_rank == 1L],
-    country_ranks$countries[country_ranks$country_rank == 2L],
-    country_ranks$studies[country_ranks$country_rank == 2L],
-    country_ranks$countries[country_ranks$country_rank == 3L],
-    country_ranks$studies[country_ranks$country_rank == 3L],
-    sum(studies$participant_sex == "Mixed"),
-    sum(studies$participant_sex == "Female"),
-    sum(studies$participant_sex == "Male"),
-    sum(studies$participant_sex %in% c("Female", "Male")),
-    round(100 * sum(studies$participant_sex %in% c("Female", "Male")) / nrow(studies)),
-    str_c(
-      case_report_labels$label[case_report_labels$participant_sex == "Female"],
-      collapse = "; "
-    ),
-    str_c(
-      case_report_labels$label[case_report_labels$participant_sex == "Male"],
-      collapse = "; "
-    ),
-    sum(single_sex_group_studies$participant_sex == "Female"),
-    n_distinct(group_contexts$record_id[
-      group_contexts$participant_sex == "Female" &
-        group_contexts$pain_origin == "Pre-existing"
-    ]),
-    first(context_summaries$context_summary[context_summaries$participant_sex == "Female"], default = "None"),
-    sum(single_sex_group_studies$participant_sex == "Male"),
-    n_distinct(group_contexts$record_id[
-      group_contexts$participant_sex == "Male" &
-        group_contexts$pain_origin == "Induced"
-    ]),
-    first(context_summaries$context_summary[context_summaries$participant_sex == "Male"], default = "None"),
-    nrow(numeric_sample_sizes),
-    sum(studies$sample_size == "NI"),
-    missing_sample_labels,
-    if (nrow(numeric_sample_sizes) > 0L) min(numeric_sample_sizes$sample_size) else "NI",
-    if (nrow(numeric_sample_sizes) > 0L) median(numeric_sample_sizes$sample_size) else "NI",
-    if (nrow(numeric_sample_sizes) > 0L) max(numeric_sample_sizes$sample_size) else "NI",
-    maximum_sample_labels
-  ))
-)
+  male_case_report_study_labels = str_c(
+    case_report_labels$label[case_report_labels$participant_sex == "Male"], collapse = "; "
+  ),
+  female_only_group_studies = sum(single_sex_group_studies$participant_sex == "Female"),
+  female_only_group_clinical_pain_studies = n_distinct(group_contexts$record_id[
+    group_contexts$participant_sex == "Female" & group_contexts$pain_origin == "Pre-existing"
+  ]),
+  female_only_group_context_summary = first(
+    context_summaries$context_summary[context_summaries$participant_sex == "Female"], default = "None"
+  ),
+  male_only_group_studies = sum(single_sex_group_studies$participant_sex == "Male"),
+  male_only_group_induced_studies = n_distinct(group_contexts$record_id[
+    group_contexts$participant_sex == "Male" & group_contexts$pain_origin == "Induced"
+  ]),
+  male_only_group_context_summary = first(
+    context_summaries$context_summary[context_summaries$participant_sex == "Male"], default = "None"
+  ),
+  numeric_sample_size_studies = nrow(numeric_sample_sizes),
+  missing_sample_size_studies = sum(studies$sample_size == "NI"),
+  missing_sample_size_study_labels = missing_sample_labels,
+  minimum_sample_size = if (nrow(numeric_sample_sizes)) min(numeric_sample_sizes$sample_size) else "NI",
+  median_sample_size = if (nrow(numeric_sample_sizes)) median(numeric_sample_sizes$sample_size) else "NI",
+  maximum_sample_size = if (nrow(numeric_sample_sizes)) max(numeric_sample_sizes$sample_size) else "NI",
+  maximum_sample_size_study_labels = maximum_sample_labels
+), name = "result", value = "value")
 
 # An empty citation list means no matching study, not a missing calculation.
 in_text_results$value[in_text_results$value == ""] <- "None"
 
 if (
-  nrow(in_text_results) != 30L ||
   anyDuplicated(in_text_results$result) ||
   any(is.na(in_text_results$value)) ||
   any(in_text_results$value == "")
@@ -520,6 +539,9 @@ panel_b <- ggplot(region_plot_data, aes(x = studies, y = region_label)) +
     axis.text.y = element_text(size = 8.5)
   )
 
+# Wrap the map key before it reaches the South American coastline.
+map_legend_rows <- max(1L, ceiling(maximum_country_count / 6L))
+
 map_plot <- ggplot() +
   geom_sf(
     data = world_counts,
@@ -561,7 +583,7 @@ map_plot <- ggplot() +
     legend.key.width = grid::unit(0.45, "cm"),
     plot.margin = margin(5, 5, 5, 5)
   ) +
-  guides(fill = guide_legend(title.position = "top", nrow = 1, byrow = TRUE))
+  guides(fill = guide_legend(title.position = "top", nrow = map_legend_rows, byrow = TRUE))
 
 if (maximum_country_count == 0L) {
   map_plot <- map_plot +
@@ -580,7 +602,7 @@ sex_colours <- c(
 )
 
 sex_plot_data <- sex_counts |>
-  filter(participant_sex %in% names(sex_colours)) |>
+  filter(studies > 0L) |>
   arrange(desc(studies), participant_sex, .locale = "en") |>
   mutate(participant_sex = factor(participant_sex, levels = rev(participant_sex)))
 
@@ -590,6 +612,7 @@ panel_c <- ggplot(
 ) +
   geom_col(width = 0.62) +
   scale_fill_manual(values = sex_colours) +
+  scale_y_discrete(labels = function(x) if_else(x == "NI", "Not established", x)) +
   scale_x_continuous(
     breaks = study_count_breaks,
     expand = expansion(mult = c(0, 0.05))
@@ -610,6 +633,8 @@ sample_size_breaks <- scales::breaks_pretty(n = 5)(
   c(0, max(c(1L, numeric_sample_sizes$sample_size)))
 )
 sample_size_upper_limit <- max(sample_size_breaks)
+
+sample_size_coverage <- sprintf("%d of %d studies", nrow(numeric_sample_sizes), nrow(studies))
 
 panel_d <- ggplot(
   numeric_sample_sizes,
@@ -659,7 +684,7 @@ panel_d <- ggplot(
     breaks = sample_size_breaks,
     expand = expansion(mult = c(0.05, 0.05))
   ) +
-  labs(title = "Sample size", x = NULL, y = "Sample size", tag = "d.") +
+  labs(title = "Sample size", subtitle = sample_size_coverage, x = NULL, y = "Sample size", tag = "d.") +
   theme_classic(base_size = 11) +
   theme(
     axis.text.x = element_blank(),
@@ -672,7 +697,7 @@ panel_d <- ggplot(
 if (nrow(numeric_sample_sizes) == 0L) {
   panel_d <- ggplot() +
     annotate("text", x = 1, y = 1, label = "No usable sample sizes") +
-    labs(title = "Sample size", tag = "d.") +
+    labs(title = "Sample size", subtitle = sample_size_coverage, tag = "d.") +
     theme_void(base_size = 11) +
     theme(
       plot.tag = element_text(face = "bold"),

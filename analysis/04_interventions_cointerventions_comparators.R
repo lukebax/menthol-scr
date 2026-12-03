@@ -15,7 +15,7 @@ suppressPackageStartupMessages({
 dictionary <- read_csv(
   file.path("data", "data_dictionary.csv"),
   col_types = cols(.default = col_character()),
-  na = character(), show_col_types = FALSE
+  na = character(), name_repair = "check_unique", show_col_types = FALSE
 )
 stop_for_problems(dictionary)
 dictionary_values <- function(field, label = "Values") {
@@ -46,29 +46,54 @@ output_dir <- file.path("outputs", "04_interventions_cointerventions_comparators
 studies <- read_csv(
   input_path,
   col_types = cols(.default = col_character()),
-  na = character(),
+  na = character(), name_repair = "check_unique",
   show_col_types = FALSE
 )
 stop_for_problems(studies)
 
+# The form has one column per dictionary field, in dictionary order.
+if (!identical(names(studies), dictionary$column_name)) {
+  missing_fields <- setdiff(dictionary$column_name, names(studies))
+  extra_fields <- setdiff(names(studies), dictionary$column_name)
+  stop(
+    "Extraction form headings must match the dictionary in order.",
+    if (length(missing_fields)) paste0(" Missing: ", paste(missing_fields, collapse = ", "), "."),
+    if (length(extra_fields)) paste0(" Unexpected: ", paste(extra_fields, collapse = ", "), ".")
+  )
+}
+
 # Check the inputs needed by this subsection.
 required_columns <- c(
-  "record_id", "first_author", "publication_year", "pharmaceutical_form",
+  "record_id", "eppi_record_id", "first_author", "publication_year", "pharmaceutical_form",
   "application_site", "co_intervention", "comparator",
   "menthol_concentration"
 )
 if (!all(required_columns %in% names(studies))) {
   stop("The extraction form is missing a column needed for Section 04.")
 }
-if (nrow(studies) == 0L || anyDuplicated(studies$record_id)) {
-  stop("The extraction form must contain at least one study row and unique record_id values.")
+if (nrow(studies) == 0L) stop("The extraction form is empty.")
+blank_cells <- which(is.na(studies) | trimws(as.matrix(studies)) == "", arr.ind = TRUE)
+if (nrow(blank_cells)) {
+  row <- blank_cells[1, "row"]
+  field <- names(studies)[blank_cells[1, "col"]]
+  stop("Blank ", field, " in data row ", row, " (record_id: ", studies$record_id[row], ").")
+}
+duplicate_ids <- unique(studies$record_id[duplicated(studies$record_id)])
+if (length(duplicate_ids)) stop("Duplicate record_id: ", paste(duplicate_ids, collapse = ", "))
+eppi_ids <- studies$eppi_record_id
+invalid_eppi_id <- !grepl("^([0-9]+|N/A)$", eppi_ids)
+if (any(invalid_eppi_id)) {
+  stop("eppi_record_id must contain digits or N/A in ",
+       paste(studies$record_id[invalid_eppi_id], collapse = ", "), ".")
+}
+real_eppi_ids <- eppi_ids[eppi_ids != "N/A"]
+duplicate_eppi_ids <- unique(real_eppi_ids[duplicated(real_eppi_ids)])
+if (length(duplicate_eppi_ids)) {
+  stop("Duplicate eppi_record_id: ", paste(duplicate_eppi_ids, collapse = ", "), ".")
 }
 if (any(!grepl("^R([0-9]{3}|[1-9][0-9]{3,})$", studies$record_id)) ||
     any(studies$record_id == "R000")) {
   stop("record_id must use R001-style study identifiers.")
-}
-if (any(is.na(studies)) || any(trimws(as.matrix(studies)) == "")) {
-  stop("The extraction form contains a blank value.")
 }
 if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
     any(studies$first_author %in% c("NI", "N/A"))) {
@@ -157,95 +182,87 @@ if (
   stop("application_site or co_intervention contains invalid missingness.")
 }
 
-# Points, ranges, and product percentages retain their reported qualifications.
-# Only point percentages explicitly describing menthol enter the concentration plot.
+# Extract the purpose separately from the reported percentage and its basis.
+# A percentage of a product such as peppermint oil is retained in the form.
+# Only a point value explicitly referring to menthol contributes a plotted dot.
 point_pattern <- paste0(
-  "^(approximately )?([0-9]+(?:\\.[0-9]+)?)% menthol ",
-  "\\(([^(),]+)(?:, (.+))?\\)$"
+  "^(?<approximate>approximately )?(?<percent>[0-9]+(?:\\.[0-9]+)?)% menthol ",
+  "\\((?<basis>[^(),]+)(?:, (?<qualification>.+))?\\)$"
 )
 range_pattern <- paste0(
-  "^(approximately )?([0-9]+(?:\\.[0-9]+)?)-([0-9]+(?:\\.[0-9]+)?)% menthol ",
-  "\\(([^(),]+)(?:, (.+))?\\)$"
+  "^(?:approximately )?(?<low>[0-9]+(?:\\.[0-9]+)?)-(?<high>[0-9]+(?:\\.[0-9]+)?)% menthol ",
+  "\\((?<basis>[^(),]+)(?:, (?<qualification>.+))?\\)$"
 )
 product_pattern <- paste0(
-  "^(approximately )?([0-9]+(?:\\.[0-9]+)?)(?:-([0-9]+(?:\\.[0-9]+)?))?% ",
-  "([^;\\[\\]]+) \\((?:([^(),]+), )?",
-  "menthol concentration not established(?:, (.+))?\\)$"
+  "^(?:approximately )?(?<low>[0-9]+(?:\\.[0-9]+)?)(?:-(?<high>[0-9]+(?:\\.[0-9]+)?))?% ",
+  "(?<product>[^;\\[\\]]+) \\((?:(?<basis>[^(),]+), )?",
+  "menthol concentration not established(?:, (?<qualification>.+))?\\)$"
 )
-purpose_pattern <- " \\[Purpose: ([^]]+)\\]$"
-purpose_parts <- str_match(concentration_entries$entry, purpose_pattern)
-
+purpose_pattern <- " \\[Purpose: (?<purpose>[^]]+)\\]$"
 concentration_entries <- concentration_entries |>
   mutate(
     concentration_entry = str_remove(entry, purpose_pattern),
-    concentration_purpose = purpose_parts[, 2],
-    is_point = str_detect(concentration_entry, point_pattern),
-    is_range = str_detect(concentration_entry, range_pattern),
-    is_product_percentage = str_detect(concentration_entry, product_pattern),
+    concentration_purpose = str_match(entry, purpose_pattern)[, "purpose"],
     is_unresolved = str_detect(concentration_entry, unresolved_pattern)
   )
 
-if (any(rowSums(select(
-  concentration_entries,
-  is_point, is_range, is_product_percentage, is_unresolved
-)) != 1L)) {
-  stop("menthol_concentration contains an invalid entry.")
-}
-if (any(
-  concentration_entries$is_unresolved !=
-    is.na(concentration_entries$concentration_purpose)
-)) {
-  stop("Each reported concentration needs one purpose tag; bare or scoped NI must remain untagged.")
-}
-if (anyDuplicated(paste(
-  concentration_entries$record_id,
-  concentration_entries$concentration_entry,
-  sep = "\r"
-))) {
-  stop("A concentration entry is repeated within a study; combine its reported purposes in one tag.")
-}
-
-range_parts <- str_match(concentration_entries$concentration_entry, range_pattern)
 point_parts <- str_match(concentration_entries$concentration_entry, point_pattern)
+range_parts <- str_match(concentration_entries$concentration_entry, range_pattern)
 product_parts <- str_match(concentration_entries$concentration_entry, product_pattern)
-reported_bases <- c(point_parts[, 4], range_parts[, 5], product_parts[, 6])
-reported_qualifications <- c(point_parts[, 5], range_parts[, 6], product_parts[, 7])
-reported_labels <- c(reported_qualifications, product_parts[, 5])
-reported_labels <- reported_labels[!is.na(reported_labels)]
-reported_percentages <- as.double(c(
-  point_parts[, 3], range_parts[, 3], range_parts[, 4],
-  product_parts[, 3], product_parts[, 4]
-))
-if (any(!is.finite(reported_percentages[!is.na(reported_percentages)]))) {
-  stop("Concentration percentages must be finite numbers.")
-}
-if (any(!nzchar(str_trim(reported_labels))) ||
-    any(reported_labels != str_trim(reported_labels))) {
-  stop("A concentration qualification or product label is empty or has surrounding spaces.")
-}
-if (any(!reported_bases[!is.na(reported_bases)] %in% allowed_bases) ||
-    any(!concentration_entries$concentration_purpose[
-      !is.na(concentration_entries$concentration_purpose)
-    ] %in% allowed_purposes)) {
-  stop("A concentration basis or purpose label is absent from the dictionary.")
-}
-if (any(as.double(range_parts[, 3]) > as.double(range_parts[, 4]), na.rm = TRUE) ||
-    any(as.double(product_parts[, 3]) > as.double(product_parts[, 4]), na.rm = TRUE)) {
-  stop("A concentration range has descending endpoints.")
-}
-if (any(str_trim(product_parts[, 5]) == "menthol", na.rm = TRUE)) {
-  stop("Use the menthol point or range format for a menthol percentage, not the product-percentage format.")
-}
+concentration_entries <- concentration_entries |>
+  mutate(
+    is_point = !is.na(point_parts[, "percent"]),
+    is_range = !is.na(range_parts[, "low"]),
+    is_product_percentage = !is.na(product_parts[, "product"])
+  )
 
-# Parse point concentrations while retaining basis and qualification for
-# within-study deduplication. Ranges and product percentages remain
-# informative extraction values but are not plotted as point estimates.
+# Diagnostics retain the study ID and the original extracted entry.
+check_concentration <- function(invalid, problem) {
+  if (any(invalid, na.rm = TRUE)) {
+    rows <- concentration_entries[which(invalid), ]
+    stop(problem, " Check menthol_concentration: ",
+         paste0(rows$record_id, " (", rows$entry, ")", collapse = "; "), ".")
+  }
+}
+check_concentration(rowSums(select(concentration_entries, is_point, is_range,
+                                   is_product_percentage, is_unresolved)) != 1L,
+                    "Expected a menthol point, menthol range, product percentage, or NI.")
+check_concentration(concentration_entries$is_unresolved != is.na(concentration_entries$concentration_purpose),
+                    "Only reported concentrations require a purpose tag.")
+check_concentration(duplicated(select(concentration_entries, record_id, concentration_entry)),
+                    "A concentration is repeated. Combine its reported purposes in one tag.")
+check_concentration(!is.na(concentration_entries$concentration_purpose) &
+                      !concentration_entries$concentration_purpose %in% allowed_purposes,
+                    "The purpose is absent from the dictionary.")
+
+# Each match uses the same name for a basis or qualification even when its
+# position differs between the point, range, and product formats.
+basis <- coalesce(point_parts[, "basis"], range_parts[, "basis"], product_parts[, "basis"])
+qualification <- coalesce(point_parts[, "qualification"], range_parts[, "qualification"],
+                          product_parts[, "qualification"])
+product <- product_parts[, "product"]
+check_concentration(!is.na(basis) & !basis %in% allowed_bases,
+                    "The percentage basis is absent from the dictionary.")
+check_concentration(qualification != str_trim(qualification) | product != str_trim(product),
+                    "Remove extra spaces from the qualification or product name.")
+check_concentration(product == "menthol",
+                    "Use the menthol point or range format for a menthol percentage.")
+
+first_percent <- as.double(coalesce(point_parts[, "percent"], range_parts[, "low"], product_parts[, "low"]))
+last_percent <- as.double(coalesce(range_parts[, "high"], product_parts[, "high"]))
+check_concentration(is.infinite(first_percent) | is.infinite(last_percent),
+                    "Concentration percentages must be finite.")
+check_concentration(first_percent > last_percent, "Range endpoints are in descending order.")
+
+# Retain the distinction between nominal, measured, and otherwise qualified
+# values from one preparation. Ranges and product percentages have no single
+# observed menthol concentration to plot.
 concentration_points <- concentration_entries |>
   mutate(
-    point_approximate = point_parts[, 2],
-    point_percent = as.double(point_parts[, 3]),
-    point_basis = point_parts[, 4],
-    point_qualification = point_parts[, 5]
+    point_approximate = point_parts[, "approximate"],
+    point_percent = as.double(point_parts[, "percent"]),
+    point_basis = point_parts[, "basis"],
+    point_qualification = point_parts[, "qualification"]
   ) |>
   filter(is_point) |>
   transmute(
@@ -464,6 +481,7 @@ unresolved_form_ids <- form_entries |>
   filter(str_detect(entry, unresolved_pattern)) |>
   pull(record_id) |>
   unique()
+# These summaries count explicit NI entries. Product percentages with unknown menthol content are classified separately.
 unresolved_concentration_ids <- concentration_entries |>
   filter(is_unresolved) |>
   pull(record_id) |>
@@ -473,112 +491,70 @@ unresolved_co_intervention_ids <- co_intervention_entries |>
   pull(record_id) |>
   unique()
 
-in_text_results <- tibble(
-  result = c(
-    "included_studies",
-    "studies_with_identified_pharmaceutical_form",
-    "studies_with_unresolved_pharmaceutical_form_information",
-    "pharmaceutical_form_summary",
-    "most_common_pharmaceutical_form",
-    "most_common_pharmaceutical_form_studies",
-    "studies_with_usable_menthol_concentration_point",
-    "studies_without_usable_menthol_concentration_point",
-    "studies_with_unresolved_menthol_concentration_information",
-    "usable_menthol_concentration_points",
-    "therapeutic_menthol_concentration_points",
-    "masking_menthol_concentration_points",
-    "studies_with_masking_menthol_concentration_point",
-    "minimum_menthol_concentration_percent",
-    "median_menthol_concentration_percent",
-    "maximum_menthol_concentration_percent",
-    "maximum_menthol_concentration_studies",
-    "maximum_menthol_concentration_study_labels",
-    "minimum_therapeutic_menthol_concentration_excluding_40_percent",
-    "maximum_therapeutic_menthol_concentration_excluding_40_percent",
-    "therapeutic_menthol_concentration_points_excluding_40_percent",
-    "studies_with_therapeutic_menthol_concentration_excluding_40_percent",
-    "studies_with_named_co_intervention",
-    "studies_with_unresolved_co_intervention_information",
-    "studies_with_named_and_unresolved_co_intervention",
-    "studies_with_fully_absent_co_intervention",
-    "named_co_intervention_summary",
-    "studies_with_classified_eligible_comparator",
-    "studies_with_no_eligible_comparator",
-    "studies_with_unresolved_comparator_information",
-    "control_comparator_studies",
-    "therapeutic_comparator_studies",
-    "therapeutic_and_control_comparator_studies",
-    "therapeutic_and_control_comparator_study_labels",
-    "comparator_type_summary"
-  ),
-  value = as.character(c(
-    nrow(studies),
-    n_distinct(form_memberships$record_id),
-    length(unresolved_form_ids),
-    if (nrow(form_counts) > 0L) {
-      str_c(
-        paste0(form_counts$pharmaceutical_form, " (", form_counts$studies, ")"),
-        collapse = " | "
-      )
-    } else "None",
-    if (nrow(form_counts) > 0L) {
-      str_c(most_common_forms$pharmaceutical_form, collapse = "; ")
-    } else "NI",
-    if (nrow(form_counts) > 0L) max(form_counts$studies) else "NI",
-    length(point_study_ids),
-    nrow(studies) - length(point_study_ids),
-    length(unresolved_concentration_ids),
-    nrow(concentration_points),
-    nrow(therapeutic_points),
-    nrow(masking_points),
-    n_distinct(masking_points$record_id),
-    if (nrow(concentration_points) > 0L) {
-      min(concentration_points$concentration_percent)
-    } else "NI",
-    if (nrow(concentration_points) > 0L) {
-      median(concentration_points$concentration_percent)
-    } else "NI",
-    if (nrow(concentration_points) > 0L) maximum_concentration else "NI",
-    n_distinct(
-      concentration_points$record_id[
-        !is.na(maximum_concentration) &
-          concentration_points$concentration_percent == maximum_concentration
-      ]
-    ),
-    maximum_concentration_labels,
-    if (nrow(therapeutic_points_excluding_40_percent) > 0L) {
-      min(therapeutic_points_excluding_40_percent$concentration_percent)
-    } else "NI",
-    if (nrow(therapeutic_points_excluding_40_percent) > 0L) {
-      max(therapeutic_points_excluding_40_percent$concentration_percent)
-    } else "NI",
-    nrow(therapeutic_points_excluding_40_percent),
-    n_distinct(therapeutic_points_excluding_40_percent$record_id),
-    n_distinct(named_co_interventions$record_id),
-    length(unresolved_co_intervention_ids),
-    length(intersect(named_co_interventions$record_id, unresolved_co_intervention_ids)),
-    sum(studies$co_intervention == "N/A"),
-    co_intervention_summary,
-    n_distinct(comparator_profiles$record_id),
-    sum(studies$comparator == "N/A"),
-    length(unresolved_comparator_ids),
-    length(unique(control_ids)),
-    length(unique(therapeutic_ids)),
-    length(both_comparator_ids),
-    both_comparator_labels,
-    comparator_type_summary
-  ))
-)
+# A study can report a point for one preparation and leave another unresolved.
+# Both-purpose points count once overall and once in each relevant purpose.
+both_purpose_points <- sum(concentration_points$concentration_purpose == "Both")
+unclear_purpose_points <- sum(concentration_points$concentration_purpose == "NI")
+if (nrow(therapeutic_points) + nrow(masking_points) - both_purpose_points +
+    unclear_purpose_points != nrow(concentration_points)) {
+  stop("Point counts by purpose do not reconcile with the total number of concentration points.")
+}
 
+results <- c(
+  included_studies = nrow(studies),
+  studies_with_identified_pharmaceutical_form = n_distinct(form_memberships$record_id),
+  studies_with_unresolved_pharmaceutical_form_information = length(unresolved_form_ids),
+  pharmaceutical_form_summary = if (nrow(form_counts)) {
+    str_c(paste0(form_counts$pharmaceutical_form, " (", form_counts$studies, ")"), collapse = " | ")
+  } else "None",
+  most_common_pharmaceutical_form = if (nrow(form_counts)) {
+    str_c(most_common_forms$pharmaceutical_form, collapse = "; ")
+  } else "NI",
+  most_common_pharmaceutical_form_studies = if (nrow(form_counts)) max(form_counts$studies) else "NI",
+  studies_with_usable_menthol_concentration_point = length(point_study_ids),
+  studies_without_usable_menthol_concentration_point = nrow(studies) - length(point_study_ids),
+  studies_with_unresolved_menthol_concentration_information = length(unresolved_concentration_ids),
+  studies_with_point_and_unresolved_concentration = length(intersect(point_study_ids, unresolved_concentration_ids)),
+  studies_without_point_and_with_unresolved_concentration = length(setdiff(unresolved_concentration_ids, point_study_ids)),
+  usable_menthol_concentration_points = nrow(concentration_points),
+  therapeutic_menthol_concentration_points = nrow(therapeutic_points),
+  masking_menthol_concentration_points = nrow(masking_points),
+  both_purpose_menthol_concentration_points = both_purpose_points,
+  unclear_purpose_menthol_concentration_points = unclear_purpose_points,
+  studies_with_masking_menthol_concentration_point = n_distinct(masking_points$record_id),
+  minimum_menthol_concentration_percent = if (nrow(concentration_points)) min(concentration_points$concentration_percent) else "NI",
+  median_menthol_concentration_percent = if (nrow(concentration_points)) median(concentration_points$concentration_percent) else "NI",
+  maximum_menthol_concentration_percent = if (nrow(concentration_points)) maximum_concentration else "NI",
+  maximum_menthol_concentration_studies = n_distinct(concentration_points$record_id[
+    concentration_points$concentration_percent == maximum_concentration
+  ]),
+  maximum_menthol_concentration_study_labels = maximum_concentration_labels,
+  minimum_therapeutic_menthol_concentration_excluding_40_percent = if (nrow(therapeutic_points_excluding_40_percent)) {
+    min(therapeutic_points_excluding_40_percent$concentration_percent)
+  } else "NI",
+  maximum_therapeutic_menthol_concentration_excluding_40_percent = if (nrow(therapeutic_points_excluding_40_percent)) {
+    max(therapeutic_points_excluding_40_percent$concentration_percent)
+  } else "NI",
+  therapeutic_menthol_concentration_points_excluding_40_percent = nrow(therapeutic_points_excluding_40_percent),
+  studies_with_therapeutic_menthol_concentration_excluding_40_percent = n_distinct(therapeutic_points_excluding_40_percent$record_id),
+  studies_with_named_co_intervention = n_distinct(named_co_interventions$record_id),
+  studies_with_unresolved_co_intervention_information = length(unresolved_co_intervention_ids),
+  studies_with_named_and_unresolved_co_intervention = length(intersect(named_co_interventions$record_id, unresolved_co_intervention_ids)),
+  studies_with_fully_absent_co_intervention = sum(studies$co_intervention == "N/A"),
+  named_co_intervention_summary = co_intervention_summary,
+  studies_with_classified_eligible_comparator = n_distinct(comparator_profiles$record_id),
+  studies_with_no_eligible_comparator = sum(studies$comparator == "N/A"),
+  studies_with_unresolved_comparator_information = length(unresolved_comparator_ids),
+  control_comparator_studies = length(control_ids),
+  therapeutic_comparator_studies = length(therapeutic_ids),
+  therapeutic_and_control_comparator_studies = length(both_comparator_ids),
+  therapeutic_and_control_comparator_study_labels = both_comparator_labels,
+  comparator_type_summary = comparator_type_summary
+)
+in_text_results <- tibble(result = names(results), value = unname(results))
 # An empty citation or named-category summary has no matching entries to list.
 in_text_results$value[in_text_results$value == ""] <- "None"
-
-if (
-  nrow(in_text_results) != 35L ||
-    anyDuplicated(in_text_results$result) ||
-    any(is.na(in_text_results$value)) ||
-    any(in_text_results$value == "")
-) {
+if (anyDuplicated(in_text_results$result) || anyNA(in_text_results$value)) {
   stop("The Section 04 in-text output is incomplete.")
 }
 
@@ -673,6 +649,7 @@ if (!setequal(allowed_purposes, names(purpose_colours))) {
   stop("The concentration-purpose categories have changed; update the Section 04 legend.")
 }
 concentration_points <- concentration_points |>
+  arrange(record_id, .locale = "en") |>
   mutate(concentration_purpose = factor(
     concentration_purpose, levels = names(purpose_colours)
   ))
@@ -737,6 +714,9 @@ panel_b <- ggplot(
   ) +
   labs(
     title = "Menthol concentration",
+    subtitle = sprintf("%d reported %s from %d %s",
+                       nrow(concentration_points), if (nrow(concentration_points) == 1L) "value" else "values",
+                       length(point_study_ids), if (length(point_study_ids) == 1L) "study" else "studies"),
     x = NULL,
     y = "Menthol concentration (%)",
     tag = "b."

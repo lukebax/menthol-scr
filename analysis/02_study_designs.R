@@ -14,6 +14,7 @@ suppressPackageStartupMessages({
 dictionary <- read_csv(
   file.path("data", "data_dictionary.csv"),
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(), show_col_types = FALSE
 )
 stop_for_problems(dictionary)
@@ -45,28 +46,56 @@ output_dir <- file.path("outputs", "02_study_designs")
 studies <- read_csv(
   input_path,
   col_types = cols(.default = col_character()),
+  name_repair = "check_unique",
   na = character(),
   show_col_types = FALSE
 )
 stop_for_problems(studies)
 
+# The form has one column per dictionary field, in dictionary order.
+if (!identical(names(studies), dictionary$column_name)) {
+  missing_fields <- setdiff(dictionary$column_name, names(studies))
+  extra_fields <- setdiff(names(studies), dictionary$column_name)
+  stop(
+    "Extraction form headings must match the dictionary in order.",
+    if (length(missing_fields)) paste0(" Missing: ", paste(missing_fields, collapse = ", "), "."),
+    if (length(extra_fields)) paste0(" Unexpected: ", paste(extra_fields, collapse = ", "), ".")
+  )
+}
+
 # Check the inputs needed by this subsection.
 required_columns <- c(
-  "record_id", "first_author", "publication_year", "study_design",
+  "record_id", "eppi_record_id", "first_author", "publication_year", "study_design",
   "pain_contexts", "pain_measurements", "participant_sex"
 )
 if (!all(required_columns %in% names(studies))) {
   stop("The extraction form is missing a column needed for Section 02.")
 }
-if (nrow(studies) == 0L || anyDuplicated(studies$record_id)) {
-  stop("The extraction form must contain at least one study row with unique record IDs.")
+if (nrow(studies) == 0L) stop("The extraction form is empty.")
+blank_cells <- which(is.na(studies) | trimws(as.matrix(studies)) == "", arr.ind = TRUE)
+if (nrow(blank_cells)) {
+  row <- blank_cells[1, "row"]
+  field <- names(studies)[blank_cells[1, "col"]]
+  stop("Blank ", field, " in data row ", row, " (record_id: ", studies$record_id[row], ").")
+}
+duplicate_ids <- unique(studies$record_id[duplicated(studies$record_id)])
+if (length(duplicate_ids)) stop("Duplicate record_id: ", paste(duplicate_ids, collapse = ", "))
+
+# Separate studies may have no EPPI record. Each real EPPI identifier belongs to one row.
+eppi_ids <- studies$eppi_record_id
+invalid_eppi_id <- !grepl("^([0-9]+|N/A)$", eppi_ids)
+if (any(invalid_eppi_id)) {
+  stop("eppi_record_id must contain digits or N/A in ",
+       paste(studies$record_id[invalid_eppi_id], collapse = ", "), ".")
+}
+real_eppi_ids <- eppi_ids[eppi_ids != "N/A"]
+duplicate_eppi_ids <- unique(real_eppi_ids[duplicated(real_eppi_ids)])
+if (length(duplicate_eppi_ids)) {
+  stop("Duplicate eppi_record_id: ", paste(duplicate_eppi_ids, collapse = ", "), ".")
 }
 if (any(!grepl("^R([0-9]{3}|[1-9][0-9]{3,})$", studies$record_id)) ||
     any(studies$record_id == "R000")) {
   stop("record_id must use R001-style study identifiers.")
-}
-if (any(is.na(studies)) || any(trimws(as.matrix(studies)) == "")) {
-  stop("The extraction form contains a blank value.")
 }
 if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
     any(studies$first_author %in% c("NI", "N/A"))) {
@@ -76,8 +105,9 @@ if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
 allowed_designs <- dictionary_values("study_design")
 sex_levels <- dictionary_values("participant_sex")
 sex_legend_order <- c("Mixed", "Male", "Female", "NI")
-if (any(!studies$study_design %in% allowed_designs)) {
-  stop("study_design contains an unexpected value.")
+invalid_design <- !studies$study_design %in% allowed_designs
+if (any(invalid_design)) {
+  stop("Unrecognised study_design for ", paste(studies$record_id[invalid_design], collapse = ", "), ".")
 }
 if (any(!studies$participant_sex %in% sex_levels)) {
   stop("participant_sex contains an unexpected value.")
@@ -117,7 +147,7 @@ if (
   ) ||
   any(measurement_pairs$measurement_pair != "NI" &
         !str_detect(measurement_pairs$measurement_pair, "^[^:;]+: [^:;]+$")) ||
-  any(str_starts(measurement_pairs$measurement_pair, "NI: ")) ||
+  any(str_detect(measurement_pairs$measurement_pair, "^(NI|N/A): ")) ||
   anyDuplicated(paste(measurement_pairs$record_id, measurement_pairs$measurement_pair, sep = "\r"))
 ) {
   stop("pain_measurements contains an invalid or repeated pair.")
@@ -161,21 +191,32 @@ induced_ids <- context_memberships |>
   filter(pain_origin == "Induced") |>
   pull(record_id) |>
   unique()
-pre_existing_ids <- context_memberships |>
+clinical_ids <- context_memberships |>
   filter(pain_origin == "Pre-existing") |>
   pull(record_id) |>
   unique()
 
 # Derive the summaries once so the figure and text use the same counts.
 design_counts <- studies |>
-  count(study_design, name = "studies") |>
+  count(study_design = factor(study_design, levels = allowed_designs),
+        name = "studies", .drop = FALSE) |>
+  mutate(study_design = as.character(study_design))
+if (sum(design_counts$studies) != nrow(studies)) {
+  stop("The study design counts must account for every included study once.")
+}
+
+# Keep a stable output name for each design, including categories with zero studies.
+design_result_names <- design_counts$study_design |>
+  str_to_lower() |>
+  str_replace_all("[^a-z0-9]+", "_") |>
+  str_remove("_$") |>
+  paste0("_studies")
+design_result_names[design_counts$study_design == "Parallel groups"] <- "parallel_group_studies"
+design_result_names[design_counts$study_design == "NI"] <- "unknown_design_studies"
+design_plot_data <- design_counts |>
+  filter(studies > 0L) |>
   arrange(desc(studies), study_design, .locale = "en") |>
-  mutate(
-    study_design = factor(
-      study_design,
-      levels = rev(study_design)
-    )
-  )
+  mutate(study_design = factor(study_design, levels = rev(study_design)))
 
 method_counts <- method_memberships |>
   count(measurement_method, name = "studies") |>
@@ -198,7 +239,7 @@ induced_order <- context_totals |>
   arrange(desc(studies), pain_context, .locale = "en") |>
   pull(pain_context)
 
-pre_existing_order <- context_totals |>
+clinical_order <- context_totals |>
   filter(pain_origin == "Pre-existing") |>
   arrange(desc(studies), pain_context, .locale = "en") |>
   pull(pain_context)
@@ -210,10 +251,10 @@ induced_counts <- context_by_sex |>
     participant_sex = factor(participant_sex, levels = sex_levels)
   )
 
-pre_existing_counts <- context_by_sex |>
+clinical_counts <- context_by_sex |>
   filter(pain_origin == "Pre-existing") |>
   mutate(
-    pain_context = factor(pain_context, levels = rev(pre_existing_order)),
+    pain_context = factor(pain_context, levels = rev(clinical_order)),
     participant_sex = factor(participant_sex, levels = sex_levels)
   )
 
@@ -237,10 +278,16 @@ threshold_ids <- measurements |>
   pull(record_id) |>
   unique()
 
+# Match Table 1 when two included studies share the same author and year.
+study_labels <- paste0(studies$first_author, " (", studies$publication_year, ")")
+duplicate_labels <- duplicated(study_labels) | duplicated(study_labels, fromLast = TRUE)
+study_labels[duplicate_labels] <- paste0(
+  study_labels[duplicate_labels], " [", studies$record_id[duplicate_labels], "]"
+)
 threshold_labels <- studies |>
+  mutate(label = study_labels) |>
   filter(record_id %in% threshold_ids) |>
   arrange(first_author, publication_year, record_id, .locale = "en") |>
-  transmute(label = paste0(first_author, " (", publication_year, ")")) |>
   pull(label) |>
   str_c(collapse = "; ")
 
@@ -248,69 +295,42 @@ if (length(threshold_ids) == 0L) threshold_labels <- "None"
 
 induced_totals <- context_totals |>
   filter(pain_origin == "Induced")
-pre_existing_totals <- context_totals |>
+clinical_totals <- context_totals |>
   filter(pain_origin == "Pre-existing")
 
 most_common_induced <- induced_totals |>
   slice_max(studies, n = 1, with_ties = TRUE) |>
   arrange(pain_context, .locale = "en")
-most_common_pre_existing <- pre_existing_totals |>
+most_common_clinical <- clinical_totals |>
   slice_max(studies, n = 1, with_ties = TRUE) |>
   arrange(pain_context, .locale = "en")
 
-in_text_results <- tibble(
-  result = c(
-    "included_studies",
-    "parallel_group_studies",
-    "cross_over_studies",
-    "pre_post_studies",
-    "single_arm_studies",
-    "case_report_studies",
-    "distinct_pain_measurement_methods",
-    "vas_studies",
-    "nrs_studies",
-    "vas_or_nrs_studies",
-    "vas_or_nrs_percent",
-    "intensity_assessment_studies",
-    "threshold_assessment_studies",
-    "intensity_and_threshold_studies",
-    "threshold_assessment_study_labels",
-    "induced_pain_studies",
-    "pre_existing_pain_studies",
-    "induced_and_pre_existing_pain_studies",
-    "most_common_induced_context",
-    "most_common_induced_context_studies",
-    "most_common_pre_existing_context",
-    "most_common_pre_existing_context_studies"
-  ),
-  value = as.character(c(
-    nrow(studies),
-    sum(studies$study_design == "Parallel groups"),
-    sum(studies$study_design == "Cross-over"),
-    sum(studies$study_design == "Pre-post"),
-    sum(studies$study_design == "Single arm"),
-    sum(studies$study_design == "Case report"),
-    n_distinct(method_memberships$measurement_method),
-    length(vas_ids),
-    length(nrs_ids),
-    length(union(vas_ids, nrs_ids)),
-    round(100 * length(union(vas_ids, nrs_ids)) / nrow(studies)),
-    length(intensity_ids),
-    length(threshold_ids),
-    length(intersect(intensity_ids, threshold_ids)),
-    threshold_labels,
-    length(induced_ids),
-    length(pre_existing_ids),
-    length(intersect(induced_ids, pre_existing_ids)),
-    if (nrow(most_common_induced)) str_c(most_common_induced$pain_context, collapse = "; ") else "N/A",
-    if (nrow(most_common_induced)) first(most_common_induced$studies) else "N/A",
-    if (nrow(most_common_pre_existing)) str_c(most_common_pre_existing$pain_context, collapse = "; ") else "N/A",
-    if (nrow(most_common_pre_existing)) first(most_common_pre_existing$studies) else "N/A"
-  ))
-)
+in_text_results <- tibble::enframe(c(
+  included_studies = nrow(studies),
+  setNames(design_counts$studies, design_result_names),
+  distinct_pain_measurement_methods = n_distinct(method_memberships$measurement_method),
+  vas_studies = length(vas_ids),
+  nrs_studies = length(nrs_ids),
+  vas_or_nrs_studies = length(union(vas_ids, nrs_ids)),
+  vas_or_nrs_percent = round(100 * length(union(vas_ids, nrs_ids)) / nrow(studies)),
+  intensity_assessment_studies = length(intensity_ids),
+  threshold_assessment_studies = length(threshold_ids),
+  intensity_and_threshold_studies = length(intersect(intensity_ids, threshold_ids)),
+  threshold_assessment_study_labels = threshold_labels,
+  induced_pain_studies = length(induced_ids),
+  clinical_pain_studies = length(clinical_ids),
+  induced_and_clinical_pain_studies = length(intersect(induced_ids, clinical_ids)),
+  most_common_induced_context = if (nrow(most_common_induced)) {
+    str_c(most_common_induced$pain_context, collapse = "; ")
+  } else "N/A",
+  most_common_induced_context_studies = if (nrow(most_common_induced)) first(most_common_induced$studies) else "N/A",
+  most_common_clinical_context = if (nrow(most_common_clinical)) {
+    str_c(most_common_clinical$pain_context, collapse = "; ")
+  } else "N/A",
+  most_common_clinical_context_studies = if (nrow(most_common_clinical)) first(most_common_clinical$studies) else "N/A"
+), name = "result", value = "value")
 
 if (
-  nrow(in_text_results) != 22L ||
   anyDuplicated(in_text_results$result) ||
   any(is.na(in_text_results$value)) ||
   any(in_text_results$value == "")
@@ -342,10 +362,11 @@ present_sexes <- sex_legend_order[
   sex_legend_order %in% context_memberships$participant_sex
 ]
 
-panel_a <- ggplot(design_counts, aes(x = studies, y = study_design)) +
+panel_a <- ggplot(design_plot_data, aes(x = studies, y = study_design)) +
   geom_col(width = 0.7, fill = "#74AF8D") +
   geom_text(aes(label = studies), hjust = -0.25, size = 3.5) +
   scale_x_continuous(breaks = study_count_breaks, expand = expansion(mult = c(0, 0.12))) +
+  scale_y_discrete(labels = function(x) if_else(x == "NI", "Not established", x)) +
   labs(title = "Study designs", x = "Number of studies") +
   panel_theme
 
@@ -372,12 +393,13 @@ panel_c <- ggplot(
     values = sex_colours,
     limits = present_sexes,
     breaks = present_sexes,
+    labels = function(x) if_else(x == "NI", "Not established", x),
     drop = FALSE,
     name = "Participant sex"
   ) +
   scale_x_continuous(breaks = study_count_breaks, expand = expansion(mult = c(0, 0.05))) +
   labs(title = "Experimentally induced pain", x = "Number of studies") +
-  guides(fill = if (nrow(pre_existing_counts) == 0L) "legend" else "none") +
+  guides(fill = if (nrow(clinical_counts) == 0L) "legend" else "none") +
   panel_theme
 if (nrow(induced_counts) == 0L) {
   panel_c <- ggplot() +
@@ -388,7 +410,7 @@ if (nrow(induced_counts) == 0L) {
 }
 
 panel_d <- ggplot(
-  pre_existing_counts,
+  clinical_counts,
   aes(x = studies, y = pain_context, fill = participant_sex)
 ) +
   geom_col(width = 0.7, show.legend = TRUE) +
@@ -396,16 +418,18 @@ panel_d <- ggplot(
     values = sex_colours,
     limits = present_sexes,
     breaks = present_sexes,
+    labels = function(x) if_else(x == "NI", "Not established", x),
     drop = FALSE,
     name = "Participant sex"
   ) +
   scale_x_continuous(breaks = study_count_breaks, expand = expansion(mult = c(0, 0.05))) +
-  labs(title = "Pre-existing pain", x = "Number of studies") +
+  labs(title = "Clinical pain", subtitle = "Includes procedural pain and pain prevention",
+       x = "Number of studies") +
   panel_theme
-if (nrow(pre_existing_counts) == 0L) {
+if (nrow(clinical_counts) == 0L) {
   panel_d <- ggplot() +
-    annotate("text", x = 0, y = 0, label = "No identified pre-existing pain contexts") +
-    labs(title = "Pre-existing pain") +
+    annotate("text", x = 0, y = 0, label = "No identified clinical pain contexts") +
+    labs(title = "Clinical pain", subtitle = "Includes procedural pain and pain prevention") +
     theme_void(base_size = 11) +
     theme(plot.title = element_text(face = "bold", size = 12))
 }

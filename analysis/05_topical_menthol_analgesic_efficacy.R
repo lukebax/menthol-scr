@@ -1,6 +1,6 @@
 # Open menthol-scr.Rproj, then run this whole script.
-# It describes confirmed reported comparisons and descriptive case-report pain
-# findings, availability within the counted inventory, and registration.
+# It counts reported efficacy findings and describes the availability of numerical
+# estimates and matching precision for counted comparisons, and study registration.
 # Figure 5 and the in-text quantities are saved in the Section 05 output folder.
 
 suppressPackageStartupMessages({
@@ -16,7 +16,7 @@ suppressPackageStartupMessages({
 dictionary <- read_csv(
   file.path("data", "data_dictionary.csv"),
   col_types = cols(.default = col_character()),
-  na = character(), show_col_types = FALSE
+  name_repair = "check_unique", na = character(), show_col_types = FALSE
 )
 stop_for_problems(dictionary)
 dictionary_values <- function(field, label = "Values") {
@@ -47,48 +47,75 @@ count_fields <- c(
   "efficacy_effect_estimate_with_precision_count"
 )
 required_columns <- c(
-  "record_id", "first_author", "publication_year", "study_design",
+  "record_id", "eppi_record_id", "first_author", "publication_year", "study_design",
   count_fields, "study_registration"
 )
 studies <- read_csv(
   file.path("data", "data_extraction_form.csv"),
   col_types = cols(.default = col_character()),
-  na = character(), show_col_types = FALSE
+  name_repair = "check_unique", na = character(), show_col_types = FALSE
 )
 stop_for_problems(studies)
+
+# The form has one column per dictionary field, in dictionary order.
+if (!identical(names(studies), dictionary$column_name)) {
+  missing_fields <- setdiff(dictionary$column_name, names(studies))
+  extra_fields <- setdiff(names(studies), dictionary$column_name)
+  stop(
+    "Extraction form headings must match the dictionary in order.",
+    if (length(missing_fields)) paste0(" Missing: ", paste(missing_fields, collapse = ", "), "."),
+    if (length(extra_fields)) paste0(" Unexpected: ", paste(extra_fields, collapse = ", "), ".")
+  )
+}
 if (!all(required_columns %in% names(studies))) {
   stop("The extraction form is missing a column needed for Section 05.")
 }
+if (nrow(studies) == 0L) stop("The extraction form is empty.")
+blank_cells <- which(is.na(studies) | trimws(as.matrix(studies)) == "", arr.ind = TRUE)
+if (nrow(blank_cells)) {
+  row <- blank_cells[1, "row"]
+  field <- names(studies)[blank_cells[1, "col"]]
+  stop("Blank ", field, " in data row ", row, " (record_id: ", studies$record_id[row], ").")
+}
+duplicate_ids <- unique(studies$record_id[duplicated(studies$record_id)])
+if (length(duplicate_ids)) stop("Duplicate record_id: ", paste(duplicate_ids, collapse = ", "))
+
+# A real EPPI-Reviewer record can identify only one included study.
+eppi_ids <- studies$eppi_record_id
+invalid_eppi_id <- !grepl("^([0-9]+|N/A)$", eppi_ids)
+if (any(invalid_eppi_id)) {
+  stop("eppi_record_id must contain digits or N/A in ",
+       paste(studies$record_id[invalid_eppi_id], collapse = ", "), ".")
+}
+real_eppi_ids <- eppi_ids[eppi_ids != "N/A"]
+duplicate_eppi_ids <- unique(real_eppi_ids[duplicated(real_eppi_ids)])
+if (length(duplicate_eppi_ids)) {
+  stop("Duplicate eppi_record_id: ", paste(duplicate_eppi_ids, collapse = ", "), ".")
+}
 studies <- studies |> select(all_of(required_columns))
 
-# Check the few input rules that directly affect these summaries.
-if (nrow(studies) == 0L || anyDuplicated(studies$record_id)) {
-  stop("The extraction form must contain at least one study row and unique record_id values.")
+# In cross-field checks, only established contradictions are errors. The
+# dictionary specifies separately which counts can legitimately be unknown.
+check_rows <- function(invalid, problem) {
+  ids <- studies$record_id[which(invalid)]
+  if (length(ids)) stop(problem, " Record IDs: ", paste(ids, collapse = ", "), ".")
 }
-if (any(is.na(studies)) || any(trimws(as.matrix(studies)) == "")) {
-  stop("The extraction form contains a blank value.")
+check_rows(!grepl("^[0-9]{4}$", studies$publication_year) |
+             studies$first_author %in% c("NI", "N/A"),
+           "Check first_author and publication_year.")
+check_rows(!grepl("^R([0-9]{3}|[1-9][0-9]{3,})$", studies$record_id) |
+             studies$record_id == "R000",
+           "record_id must use R001-style study identifiers.")
+for (field in count_fields) {
+  allowed <- if (field == "efficacy_result_count") "^([0-9]+|NI)$" else "^([0-9]+|NI|N/A)$"
+  check_rows(!grepl(allowed, studies[[field]]), paste("Invalid count in", field))
 }
-if (any(!grepl("^[0-9]{4}$", studies$publication_year)) ||
-    any(studies$first_author %in% c("NI", "N/A"))) {
-  stop("Each study needs a first-author name and a four-digit publication year.")
-}
-if (any(!grepl("^R([0-9]{3}|[1-9][0-9]{3,})$", studies$record_id)) ||
-    any(studies$record_id == "R000")) {
-  stop("record_id must use R001-style study identifiers.")
-}
-if (any(!grepl("^([0-9]+|NI)$", studies$efficacy_result_count)) ||
-    any(!grepl("^([0-9]+|NI|N/A)$", studies$efficacy_effect_estimate_count)) ||
-    any(!grepl("^([0-9]+|NI|N/A)$", studies$efficacy_effect_estimate_with_precision_count))) {
-  stop("The efficacy counts must follow the integer, NI, and N/A dictionary rules.")
-}
-if (any(!studies$study_design %in% dictionary_values("study_design"))) {
-  stop("study_design contains an unexpected value.")
-}
+check_rows(!studies$study_design %in% dictionary_values("study_design"),
+           "Unrecognised study_design.")
 case_report <- studies$study_design == "Case report"
-if (any((studies$efficacy_effect_estimate_count == "N/A") != case_report) ||
-    any((studies$efficacy_effect_estimate_with_precision_count == "N/A") != case_report)) {
-  stop("Use paired N/A for descriptive case reports, independently of their first count.")
-}
+check_rows((studies$efficacy_effect_estimate_count == "N/A") != case_report |
+             (studies$efficacy_effect_estimate_with_precision_count == "N/A") != case_report,
+           "Only descriptive case reports use N/A, in both estimate and precision counts.")
 allowed_registration <- dictionary_values("study_registration")
 registration_levels <- c(
   "Prospective", "Retrospective",
@@ -97,9 +124,7 @@ registration_levels <- c(
 if (!setequal(allowed_registration, c(registration_levels[1:3], "NI"))) {
   stop("The registration categories have changed; update the Section 05 summaries and legend.")
 }
-if (any(!studies$study_registration %in% allowed_registration)) {
-  stop("study_registration contains an unexpected value.")
-}
+check_rows(!studies$study_registration %in% allowed_registration, "Unrecognised study_registration.")
 
 studies <- studies |>
   mutate(
@@ -107,47 +132,37 @@ studies <- studies |>
     study_registration = if_else(study_registration == "NI", "Unresolved", study_registration),
     study_label = paste0(first_author, " (", publication_year, ") [", record_id, "]")
   )
-if (any(!is.finite(as.matrix(studies[count_fields])) &
-        !is.na(as.matrix(studies[count_fields])))) {
-  stop("Efficacy counts must be finite whole numbers or permitted missingness values.")
+for (field in count_fields) {
+  check_rows(is.infinite(studies[[field]]), paste("Non-finite count in", field))
 }
-if (any(studies$efficacy_effect_estimate_count > studies$efficacy_result_count, na.rm = TRUE) ||
-    any(studies$efficacy_effect_estimate_with_precision_count >
-          studies$efficacy_effect_estimate_count, na.rm = TRUE) ||
-    any(studies$efficacy_effect_estimate_with_precision_count >
-          studies$efficacy_result_count, na.rm = TRUE)) {
-  stop("Counts must satisfy: with precision <= with estimate <= all results.")
-}
-non_cases <- studies |> filter(study_design != "Case report")
-if (any(
-  non_cases$efficacy_result_count == 0 &
-    (is.na(non_cases$efficacy_effect_estimate_count) |
-       non_cases$efficacy_effect_estimate_count != 0 |
-       is.na(non_cases$efficacy_effect_estimate_with_precision_count) |
-       non_cases$efficacy_effect_estimate_with_precision_count != 0), na.rm = TRUE
-) || any(
-  non_cases$efficacy_effect_estimate_count == 0 &
-    (is.na(non_cases$efficacy_effect_estimate_with_precision_count) |
-       non_cases$efficacy_effect_estimate_with_precision_count != 0), na.rm = TRUE
-)) {
-  stop("Zero comparisons require zero availability; zero estimates require zero precision.")
-}
-# NI does not cascade. Confirmed availability nevertheless establishes an
-# available estimate and a counted comparison, so their counts cannot be NI.
-if (any(
-  is.na(non_cases$efficacy_result_count) &
-    (non_cases$efficacy_effect_estimate_count > 0 |
-       non_cases$efficacy_effect_estimate_with_precision_count > 0), na.rm = TRUE
-) || any(
-  is.na(non_cases$efficacy_effect_estimate_count) &
-    non_cases$efficacy_effect_estimate_with_precision_count > 0, na.rm = TRUE
-)) {
-  stop("A confirmed available estimate or precision measure requires a positive count of its eligible comparisons.")
-}
+with(studies, {
+  check_rows(efficacy_effect_estimate_count > efficacy_result_count |
+               efficacy_effect_estimate_with_precision_count > efficacy_effect_estimate_count |
+               efficacy_effect_estimate_with_precision_count > efficacy_result_count,
+             "Precision cannot exceed available estimates or estimates exceed counted findings.")
+  check_rows(!case_report & efficacy_result_count == 0 &
+               (is.na(efficacy_effect_estimate_count) | efficacy_effect_estimate_count != 0 |
+                  is.na(efficacy_effect_estimate_with_precision_count) |
+                  efficacy_effect_estimate_with_precision_count != 0),
+             "Zero eligible comparisons require zero estimate and precision counts.")
+  check_rows(!case_report & efficacy_effect_estimate_count == 0 &
+               (is.na(efficacy_effect_estimate_with_precision_count) |
+                  efficacy_effect_estimate_with_precision_count != 0),
+             "Zero estimates require zero estimates with precision.")
+  check_rows(is.na(efficacy_result_count) &
+               (efficacy_effect_estimate_count > 0 | efficacy_effect_estimate_with_precision_count > 0),
+             "A confirmed estimate or matching precision requires a known positive comparison count.")
+  check_rows(is.na(efficacy_effect_estimate_count) & efficacy_effect_estimate_with_precision_count > 0,
+             "Confirmed matching precision requires a known positive estimate count.")
+})
 result_counts <- studies$efficacy_result_count[!is.na(studies$efficacy_result_count)]
 
-# Coverage describes only the confirmed counted comparison inventory. A zero
-# denominator is undefined, not All or None; case reports remain N/A.
+# Only studies with a confirmed eligible comparison enter the abstract's
+# denominator for estimates. A case report can contribute descriptive findings.
+studies_with_comparisons <- studies |> filter(study_design != "Case report", efficacy_result_count > 0)
+
+# Each numerical-reporting category counts studies. Case reports, studies
+# with zero comparisons, and unresolved counts retain distinct categories.
 coverage_levels <- c("All", "Some", "None", "No counted comparisons", "N/A", "Unresolved")
 coverage_counts <- studies |>
   select(record_id, study_design, all_of(count_fields)) |>
@@ -176,23 +191,27 @@ registration_labels <- studies |>
   group_by(study_registration, .drop = FALSE) |>
   summarise(labels = if (n() == 0L) "None" else paste(study_label, collapse = "; "), .groups = "drop")
 
+# These summaries count confirmed availability. Where a study has at least one
+# comparison but its estimate count is unknown, disclose that uncertainty.
+efficacy_results <- c(
+  included_studies = nrow(studies),
+  studies_with_unresolved_efficacy_result_count = sum(is.na(studies$efficacy_result_count)),
+  studies_with_multiple_efficacy_results = sum(result_counts > 1),
+  median_efficacy_results_per_study = if (length(result_counts)) median(result_counts) else "NI",
+  efficacy_results_per_study_iqr = if (length(result_counts)) {
+    paste(quantile(result_counts, c(0.25, 0.75), names = FALSE), collapse = "–")
+  } else "NI",
+  efficacy_results_per_study_range = if (length(result_counts)) {
+    paste(range(result_counts), collapse = "–")
+  } else "NI",
+  studies_with_at_least_one_counted_comparison = nrow(studies_with_comparisons),
+  studies_with_at_least_one_confirmed_effect_estimate =
+    sum(studies_with_comparisons$efficacy_effect_estimate_count > 0, na.rm = TRUE),
+  studies_with_counted_comparisons_and_unresolved_estimate_count =
+    sum(is.na(studies_with_comparisons$efficacy_effect_estimate_count))
+)
 in_text_results <- bind_rows(
-  tibble(
-    result = c(
-      "included_studies", "studies_with_unresolved_efficacy_result_count",
-      "studies_with_multiple_efficacy_results", "median_efficacy_results_per_study",
-      "efficacy_results_per_study_iqr",
-      "efficacy_results_per_study_range"
-    ),
-    value = as.character(c(
-      nrow(studies), sum(is.na(studies$efficacy_result_count)), sum(result_counts > 1),
-      if (length(result_counts)) median(result_counts) else "NI",
-      if (length(result_counts)) {
-        paste(quantile(result_counts, c(0.25, 0.75), names = FALSE), collapse = "–")
-      } else "NI",
-      if (length(result_counts)) paste(range(result_counts), collapse = "–") else "NI"
-    ))
-  ),
+  tibble(result = names(efficacy_results), value = as.character(efficacy_results)),
   coverage_counts |>
     transmute(
       result = paste0(
@@ -233,7 +252,8 @@ figure_theme <- theme_minimal(base_size = 11) +
   )
 rain_colour <- "#74AF8D"
 result_plot_data <- studies |>
-  filter(!is.na(efficacy_result_count))
+  filter(!is.na(efficacy_result_count)) |>
+  arrange(record_id)
 result_count_breaks <- study_count_breaks(c(0, max(c(1, result_counts))))
 result_count_upper_limit <- max(c(1, result_counts, result_count_breaks))
 rain_point_position <- ggpp::position_jitternudge(
@@ -285,7 +305,10 @@ panel_a <- ggplot(result_plot_data, aes(x = factor(""), y = efficacy_result_coun
     breaks = result_count_breaks,
     expand = expansion(mult = c(0.05, 0.05))
   ) +
-  labs(title = "Efficacy results", x = NULL, y = "Results per study") +
+  labs(
+    title = "Efficacy findings", subtitle = "Confirmed minimum across\nassessed pain contexts",
+    x = NULL, y = "Eligible findings per study"
+  ) +
   theme_classic(base_size = 11) +
   theme(
     axis.text.x = element_blank(),
@@ -297,8 +320,8 @@ panel_a <- ggplot(result_plot_data, aes(x = factor(""), y = efficacy_result_coun
   )
 if (length(result_counts) == 0L) {
   panel_a <- ggplot() +
-    annotate("text", x = 0, y = 0, label = "No resolved counts\nof efficacy results") +
-    labs(title = "Efficacy results") +
+    annotate("text", x = 0, y = 0, label = "No established counts\nof eligible findings") +
+    labs(title = "Efficacy findings") +
     theme_void(base_size = 11) +
     theme(
       plot.title = element_text(face = "bold", size = 12),
@@ -372,3 +395,5 @@ ggsave(
   device = grDevices::cairo_pdf, width = 10, height = 4.2, units = "in",
   fallback_resolution = 600, bg = "white"
 )
+
+message("Section 05 outputs written to: ", output_dir)
